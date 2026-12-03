@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""vx — offline Verus toolkit for exams: verify, self-check, and read the docs."""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import difflib
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from vxlib import docs, syntax  # noqa: E402
+from vxlib.exam import (ExamError, UnregisteredExercise, freeze, load_exercise, sha256_file,
+                        stub_source)  # noqa: E402
+from vxlib.integrity import compare, format_report, proof_regions  # noqa: E402
+from vxlib.lexer import LexError  # noqa: E402
+from vxlib.proofs import DEFAULT_MACROS, analyze  # noqa: E402
+from vxlib.runner import print_result, run, summarise, target_args, version  # noqa: E402
+
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+EXIT_STATUS = {"pass": 0, "fail": 1, "incomplete": 3}
+OVERVIEW = """\
+vx — offline Verus toolkit (Verus {version})
+
+Work on a proof
+  vx verify FILE [--fn NAME] [-x]   run Verus; errors are grouped by function
+           [-- VERUS_ARGS]          (anything after `--` goes to Verus unchanged)
+  vx check FILE                     everything the grader checks: frozen code,
+                                    allowed proof constructs, Verus, --no-cheating
+                                    (always the whole file, exam settings only)
+  vx diff FILE                      your changes compared with the pristine exercise
+  vx regions FILE                   highlight what you may edit (proof material)
+  vx reset FILE                     restore the pristine exercise (keeps a backup)
+
+Read the documentation (all offline, matched to the installed Verus)
+  vx guide                          table of contents of the Verus guide
+  vx guide PAGE | -s REGEX          read a page (code included) | search all pages
+  vx vstd NAME                      show a vstd definition, e.g. `vx vstd Seq::push`
+  vx vstd --outline FILE | -s REGEX list a vstd file's public items | grep vstd
+  vx examples REGEX                 search Verus's verified examples and test suite
+  vx examples --show REF            print one example or test
+  vx docs                           where the docs live (HTML / markdown copies)
+
+Instructors
+  vx freeze FILE...                 snapshot pristine exercises into exam.json
+  vx docs sync                      export guide/examples/tests at the Verus commit
+
+Run `vx COMMAND -h` for options.
+"""
+
+
+def paint(text: str, code: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if COLOR else text
+
+
+def mark(ok) -> str:
+    if ok is None:
+        return paint("SKIP", "33")
+    return paint("PASS", "32") if ok else paint("FAIL", "31;1")
+
+
+def read(path: Path) -> str:
+    try:
+        return path.read_text()
+    except OSError as e:
+        raise SystemExit(f"vx: cannot read {path}: {e.strerror}")
+
+
+def cmd_verify(args, extra) -> int:
+    path = Path(args.file)
+    analysis = analyze(read(path))
+    flags = target_args(analysis, args.fn)
+    if args.expand:
+        flags.append("--expand-errors")
+    if args.rlimit:
+        flags += ["--rlimit", str(args.rlimit)]
+    if args.profile:
+        flags.append("--profile")
+    if args.time:
+        flags.append("--time")
+    if args.triggers:
+        flags += ["--triggers-mode", "verbose"]
+    result = run(path, flags + extra, timeout=args.timeout, color=COLOR)
+    print_result(result, path, analysis)
+    if not result.success and not args.expand and result.errors:
+        print("   rerun with -x (--expand-errors) to see which part of a failing "
+              "assertion or clause is false")
+    return 0 if result.success else 1
+
+
+def cmd_check(args, _) -> int:
+    # Never forwards caller-supplied Verus arguments (see main): the grade must cover the
+    # whole file under exam.json's settings.
+    ex = load_exercise(Path(args.file), Path(args.original) if args.original else None,
+                       Path(args.policy) if args.policy else None)
+    with tempfile.TemporaryDirectory(prefix="vx-check-") as tmp:
+        snapshot = Path(tmp) / ex.student.name
+        try:
+            shutil.copyfile(ex.student, snapshot)
+        except OSError as e:
+            raise ExamError(f"cannot copy submission {ex.student}: {e.strerror}") from e
+        return check_snapshot(args, ex, snapshot)
+
+
+def compare_exercise(ex, original: str, student: str):
+    return compare(original, student, ex.max_rlimit, DEFAULT_MACROS | frozenset(ex.extra_macros),
+                   editable_functions=ex.editable_functions, parser=syntax.parser_path(),
+                   allow_function_decreases=ex.allow_function_decreases)
+
+
+def check_snapshot(args, ex, snapshot: Path) -> int:
+    student_src, original_src = read(snapshot), read(ex.original)
+    if args.json:
+        student_info = {"student": str(ex.student), "student_sha256": sha256_file(snapshot)}
+    say = (lambda *a: None) if args.json else print
+    say(f"vx check {ex.student.name}  (pristine: {os.path.relpath(ex.original)}, "
+        f"Verus {version()})")
+    if ex.frozen_with and ex.frozen_with != version():
+        say(paint(f"  warning: exercise was frozen with Verus {ex.frozen_with}; "
+                  f"this machine has {version()}", "33"))
+    if ex.original_tampered():
+        say(paint("  warning: the pristine copy does not match the hash in exam.json; the "
+                  "grader uses its own copy", "33"))
+    try:
+        report = compare_exercise(ex, original_src, student_src)
+    except LexError as e:
+        if args.json:
+            print(json.dumps({"verdict": "fail", **student_info, "parse_error": str(e)}))
+        else:
+            print(f"\n[1/4] {mark(False)}  the submission does not parse: {e}")
+            print(f"\n{paint('would FAIL the exam checks', '31;1')}")
+        return 1
+    frozen_ok, audit_ok = not report.hunks, not report.violations
+    say(f"\n[1/4] {mark(frozen_ok)}  specs, executable code and trusted code are unchanged")
+    say(f"[2/4] {mark(audit_ok)}  proof code uses only permitted constructs")
+    if not report.ok:
+        say(format_report(report, ex.student.name, ex.original.name))
+    if report.parser_shadow is not None:
+        for side, result in report.parser_shadow.items():
+            if "error" in result:
+                say(f"  AST comparison ({side}): {result['error']}")
+            else:
+                differences = result["differences"]
+                say(f"  AST comparison ({side}): {len(differences)} proof boundary differences")
+                for difference in differences[:5]:
+                    say(f"    line {difference['line']}: {difference['kind']} "
+                        f"({difference['side']} only at these offsets)")
+
+    verify = nocheat = None
+    nocheat_note = ""
+    if not args.no_verify:
+        flags = ["--rlimit", str(ex.rlimit)]
+        result = run(snapshot, flags, timeout=ex.timeout, color=COLOR and not args.json,
+                     display_path=ex.student)
+        verify = result
+        say(f"\n[3/4] {mark(result.grading_success)}  Verus verifies the file "
+            f"({result.verified} verified, {result.errors} errors, {result.seconds:.0f}s)")
+        if result.success and not result.grading_success:
+            say("      grading requires at least one verified function")
+        if not result.success and not args.json:
+            print_result(result, ex.student, report.student, show_diagnostics=args.verbose)
+            if not args.verbose:
+                print("   (run `vx verify` for the full Verus messages)")
+        if ex.unstubbed:
+            nocheat_note = ("trusted item(s) without a verification-equivalent stub: " +
+                            ", ".join(ex.unstubbed) + "; checks 1-2 already exclude new "
+                            "assumptions")
+            say(f"[4/4] {mark(None)}  --no-cheating: {nocheat_note}")
+        else:
+            try:
+                shadow = snapshot
+                if ex.stubs:
+                    stub_dir = Path(tempfile.mkdtemp(prefix="vx-nocheat-", dir=snapshot.parent))
+                    shadow = stub_dir / snapshot.name
+                    shadow.write_text(stub_source(report.student, ex.stubs))
+                nocheat = run(shadow, flags + ["--no-cheating"], timeout=ex.timeout,
+                              display_path=ex.student)
+            except ExamError as e:
+                nocheat_note = str(e)
+            ok = nocheat.grading_success if nocheat else False
+            stubbed = ", ".join(ex.stubs) or "none"
+            say(f"[4/4] {mark(ok)}  Verus --no-cheating (trusted items stubbed: {stubbed})")
+            if nocheat and nocheat.success and not ok:
+                say("      grading requires at least one verified function")
+            if nocheat and not ok and not args.json:
+                for d in nocheat.diagnostics:
+                    if d.level == "error" and not d.message.startswith("aborting"):
+                        print(f"      line {d.line}: {d.message}")
+            if nocheat_note:
+                say(f"      {nocheat_note}")
+
+    # A normal verification run must establish at least one obligation.
+    # The extra --no-cheating run is required when every trusted item can be stubbed.
+    if args.no_verify:
+        verdict = "incomplete" if report.ok else "fail"
+    else:
+        nocheat_ok = nocheat.grading_success if nocheat is not None else bool(ex.unstubbed)
+        verdict = "pass" if report.ok and verify.grading_success and nocheat_ok else "fail"
+    if args.json:
+        print(json.dumps(check_json(ex, student_info, report, verify, nocheat, nocheat_note,
+                                    verdict, args.no_verify), indent=2))
+    else:
+        text, color = {
+            "pass": ("would PASS the exam checks", "32;1"),
+            "fail": ("would FAIL the exam checks", "31;1"),
+            "incomplete": ("checks 1-2 pass, but Verus was not run: this is NOT a pass "
+                           "(run without --no-verify for the full check)", "33;1"),
+        }[verdict]
+        print(f"\n{paint(text, color)}")
+    return EXIT_STATUS[verdict]
+
+
+def check_json(ex, student_info, report, verify, nocheat, note, verdict, skipped) -> dict:
+    def run_info(r):
+        if r is None:
+            return None
+        rows, _ = summarise(r, report.student, ex.student)
+        return {"success": r.grading_success, "verified": r.verified, "errors": r.errors,
+                "seconds": round(r.seconds, 1), "timed_out": r.timed_out, "failures": rows}
+    return {
+        "verdict": verdict,
+        "verus_version": version(),
+        **student_info,
+        "original": str(ex.original), "original_sha256": sha256_file(ex.original),
+        "original_matches_policy": not ex.original_tampered(),
+        "frozen_code_unchanged": not report.hunks,
+        "frozen_code_changes": [{"kind": h.tag, "student_lines": h.student_lines,
+                                 "original_lines": h.original_lines, "where": h.where}
+                                for h in report.hunks],
+        "proof_code_violations": [{"line": v.line, "message": v.message}
+                                  for v in report.violations],
+        **({"parser_shadow": report.parser_shadow} if report.parser_shadow is not None else {}),
+        "verification": "skipped" if skipped else run_info(verify),
+        "no_cheating": "skipped" if skipped else (run_info(nocheat) or {"skipped": note}),
+    }
+
+
+def cmd_diff(args, _) -> int:
+    ex = load_exercise(Path(args.file), Path(args.original) if args.original else None,
+                       Path(args.policy) if args.policy else None)
+    original, student = read(ex.original), read(ex.student)
+    a, b = original.splitlines(True), student.splitlines(True)
+    for line in difflib.unified_diff(a, b, f"pristine/{ex.student.name}", ex.student.name):
+        color = "32" if line.startswith("+") else "31" if line.startswith("-") else \
+            "36" if line.startswith("@@") else ""
+        sys.stdout.write(paint(line, color) if color else line)
+    report = compare_exercise(ex, original, student)
+    print(f"\n{mark(report.ok)}  "
+          + ("all changes are permitted proof edits" if report.ok else
+             f"{len(report.hunks)} change(s) to frozen code, {len(report.violations)} "
+             f"forbidden construct(s); run `vx check {args.file}` for details"))
+    return 0 if report.ok else 1
+
+
+def cmd_regions(args, _) -> int:
+    file = Path(args.file)
+    source = read(file)
+    try:
+        ex = load_exercise(file, Path(args.original) if args.original else None,
+                           Path(args.policy) if args.policy else None)
+    except UnregisteredExercise:
+        if args.original or args.policy:
+            raise
+        analysis = analyze(source)
+    else:
+        analysis = compare_exercise(ex, read(ex.original), source).student
+    regions = proof_regions(analysis)
+    if COLOR:
+        out, last = [], 0
+        for start, end, _ in regions:
+            out += [source[last:start], paint(source[start:end], "32")]
+            last = end
+        out.append(source[last:])
+        text = "".join(out)
+        print("green = proof material you may edit; everything else is frozen "
+              "(new `proof fn` lemmas may be added anywhere an item is allowed)\n")
+        for n, line in enumerate(text.splitlines(), 1):
+            print(f"{n:5d}  {line}")
+        return 0
+    starts = []
+    for start, end, _ in regions:
+        starts.append((source.count("\n", 0, start) + 1, source.count("\n", 0, end) + 1))
+    print("P = line contains editable proof material; other code is frozen\n")
+    for n, line in enumerate(source.splitlines(), 1):
+        flag = "P" if any(lo <= n <= hi for lo, hi in starts) else " "
+        print(f"{flag}{n:5d}  {line}")
+    return 0
+
+
+def cmd_reset(args, _) -> int:
+    ex = load_exercise(Path(args.file), Path(args.original) if args.original else None)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = ex.student.with_name(f"{ex.student.name}.bak-{stamp}")
+    if not args.yes:
+        reply = input(f"replace {ex.student.name} with the pristine exercise "
+                      f"(your version is kept as {backup.name})? [y/N] ")
+        if reply.strip().lower() not in ("y", "yes"):
+            print("unchanged")
+            return 1
+    shutil.copyfile(ex.student, backup)
+    shutil.copyfile(ex.original, ex.student)
+    ex.student.chmod(0o644)
+    print(f"restored {ex.student.name}; previous version saved as {backup.name}")
+    return 0
+
+
+def cmd_freeze(args, _) -> int:
+    status = 0
+    for name in args.files:
+        try:
+            info = freeze(Path(name), force=args.force)
+        except (ExamError, OSError) as e:
+            print(f"vx: {name}: {e}", file=sys.stderr)
+            status = 1
+            continue
+        print(f"{name}: pristine copy {os.path.relpath(info['original'])} "
+              f"(sha256 {info['sha256'][:12]}…) registered in {os.path.relpath(info['policy'])}")
+        for item, stub in info["trusted_stubs"].items():
+            print(f"    trusted `{item}`: --no-cheating layer will verify it as `{stub}`")
+        for item in info["trusted_unstubbed"]:
+            print(paint(f"    trusted `{item}` has no automatic stub; the --no-cheating layer "
+                        f"is skipped unless you add one under trusted_stubs", "33"))
+    return status
+
+
+def cmd_guide(args, _) -> int:
+    return docs.guide(" ".join(args.page) or None, args.search, not args.no_pager, args.path)
+
+
+def cmd_vstd(args, _) -> int:
+    if args.search:
+        return docs.vstd_search(args.search)
+    if args.outline:
+        return docs.vstd_outline(args.outline)
+    if not args.name:
+        print("usage: vx vstd NAME | --outline FILE | -s REGEX   (e.g. vx vstd Seq::push, "
+              "vx vstd --outline seq_lib)")
+        return 2
+    return docs.vstd_lookup(args.name, args.body)
+
+
+def cmd_examples(args, _) -> int:
+    if args.show:
+        return docs.examples_show(args.show, not args.no_pager)
+    if not args.pattern:
+        print("usage: vx examples REGEX | --show REF   (e.g. vx examples 'invariant_except_break')")
+        return 2
+    return docs.examples_search(args.pattern)
+
+
+def cmd_docs(args, _) -> int:
+    return docs.sync() if args.action == "sync" else docs.status()
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="vx", add_help=False)
+    p.add_argument("-h", "--help", action="store_true")
+    sub = p.add_subparsers(dest="command")
+
+    v = sub.add_parser("verify", help="run Verus on a file")
+    v.add_argument("file")
+    v.add_argument("--fn", help="verify only this function (e.g. push_front or List::push_front)")
+    v.add_argument("-x", "--expand", action="store_true", help="--expand-errors")
+    v.add_argument("--rlimit", type=float, help="SMT resource limit (default 10)")
+    v.add_argument("--profile", action="store_true", help="profile quantifier instantiations")
+    v.add_argument("--time", action="store_true", help="report verification time")
+    v.add_argument("--triggers", action="store_true", help="show all chosen triggers")
+    v.add_argument("--timeout", type=int, default=900, help="seconds before giving up")
+    v.set_defaults(run=cmd_verify, passthrough=True)
+
+    c = sub.add_parser("check", help="run every exam check on a submission",
+                       description="Run every exam check. Verus always verifies the whole "
+                       "file with the settings in exam.json; extra Verus arguments are "
+                       "rejected (use `vx verify FILE -- ARGS` to experiment). Exit status: "
+                       "0 pass, 1 fail, 2 usage or setup error, 3 incomplete (--no-verify "
+                       "and checks 1-2 pass).")
+    c.add_argument("file")
+    c.add_argument("--original", help="pristine exercise (default: from exam.json)")
+    c.add_argument("--policy", help="exam.json to use")
+    c.add_argument("--json", action="store_true", help="machine-readable verdict")
+    c.add_argument("--no-verify", action="store_true",
+                   help="only checks 1-2 (fast); never a pass: at best `incomplete`, exit 3")
+    c.add_argument("-v", "--verbose", action="store_true", help="show full Verus messages")
+    c.set_defaults(run=cmd_check)
+
+    for name, fn, text in (("diff", cmd_diff, "show your edits"),
+                           ("reset", cmd_reset, "restore the pristine exercise")):
+        d = sub.add_parser(name, help=text)
+        d.add_argument("file")
+        d.add_argument("--original")
+        if name == "reset":
+            d.add_argument("-y", "--yes", action="store_true")
+        else:
+            d.add_argument("--policy", help="exam.json to use")
+        d.set_defaults(run=fn)
+
+    r = sub.add_parser("regions", help="highlight editable proof material")
+    r.add_argument("file")
+    r.add_argument("--original", help="pristine exercise (default: from exam.json)")
+    r.add_argument("--policy", help="exam.json to use")
+    r.set_defaults(run=cmd_regions)
+
+    f = sub.add_parser("freeze", help="(instructors) register pristine exercises")
+    f.add_argument("files", nargs="+")
+    f.add_argument("--force", action="store_true")
+    f.set_defaults(run=cmd_freeze)
+
+    g = sub.add_parser("guide", help="read the Verus guide offline")
+    g.add_argument("page", nargs="*")
+    g.add_argument("-s", "--search", metavar="REGEX")
+    g.add_argument("--path", action="store_true", help="print the page's file path")
+    g.add_argument("--no-pager", action="store_true")
+    g.set_defaults(run=cmd_guide)
+
+    s = sub.add_parser("vstd", help="look up vstd definitions")
+    s.add_argument("name", nargs="?")
+    s.add_argument("-s", "--search", metavar="REGEX")
+    s.add_argument("--outline", metavar="FILE")
+    s.add_argument("--body", action="store_true", help="include proof/exec bodies")
+    s.set_defaults(run=cmd_vstd)
+
+    e = sub.add_parser("examples", help="search verified examples and tests")
+    e.add_argument("pattern", nargs="?")
+    e.add_argument("--show", metavar="REF")
+    e.add_argument("--no-pager", action="store_true")
+    e.set_defaults(run=cmd_examples)
+
+    o = sub.add_parser("docs", help="documentation locations; `docs sync` for instructors")
+    o.add_argument("action", nargs="?", choices=["sync"])
+    o.set_defaults(run=cmd_docs)
+    return p
+
+
+def main(argv) -> int:
+    extra = []
+    if "--" in argv:
+        cut = argv.index("--")
+        argv, extra = argv[:cut], argv[cut + 1:]
+    p = parser()
+    args = p.parse_args(argv)
+    if args.help and not args.command or not args.command:
+        print(OVERVIEW.format(version=version()))
+        return 0
+    # Only `verify` (a development command) forwards raw Verus arguments. `check` is the
+    # grading command: its Verus runs are fixed by exam.json, because flags such as
+    # --verify-function or --verify-only-module make Verus skip the failing functions and
+    # report "0 errors", and other flags (--rlimit, --no-lifetime, --cfg, ...) weaken it too.
+    if extra and not getattr(args, "passthrough", False):
+        hint = ("; the grading run always verifies the whole file with the settings in "
+                "exam.json. To experiment with Verus flags use `vx verify FILE -- ARGS`"
+                if args.command == "check" else "")
+        print(f"vx {args.command}: does not accept Verus arguments after `--` "
+              f"(got: {' '.join(extra)}){hint}", file=sys.stderr)
+        return 2
+    try:
+        return args.run(args, extra)
+    except (ExamError, syntax.SyntaxError) as e:
+        print(f"vx: {e}", file=sys.stderr)
+        return 2
+    except LexError as e:
+        print(f"vx: cannot parse the file: {e}", file=sys.stderr)
+        return 2
+    except BrokenPipeError:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,10 @@
+[package]
+name = "vx-parser"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+# Match the parser dependency in tools/verus/Cargo.toml.
+verus_syn = { version = "=0.0.0-2026-08-02-0125", features = ["full", "visit"] }

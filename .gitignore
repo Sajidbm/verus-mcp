@@ -1,0 +1,4 @@
+/tools/
+/scripts/vx-parser/target/
+__pycache__/
+*.bak-*
