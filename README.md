@@ -1,8 +1,8 @@
 # vx MCP for Verus
 
 `vx` is a local toolkit for working on Verus proofs. The MCP server lets a
-client read and edit exercises, verify proofs, check edits against a frozen
-exercise, and search the Verus guide, standard library, and examples.
+client verify Cargo projects, read and edit exercises, check edits against a
+frozen exercise, and search the Verus guide, standard library, and examples.
 
 ## Start the server
 
@@ -24,6 +24,47 @@ For example, in Claude Code run this from the checkout.
 ```sh
 claude mcp add vx -- uv run --offline --script "$PWD/scripts/vx_mcp.py"
 ```
+
+## Verify a Cargo project
+
+Set `VX_PROJECT_ROOT` in the MCP server's environment to enable `verify_project`.
+Put the project's Cargo and Verus toolchain on the server's `PATH`. The same
+`cargo verus verify` command should work from the project directory in a shell.
+The crates to verify must opt in with `[package.metadata.verus]` and
+`verify = true`, as described in the [Verus Cargo guide](https://verus-lang.github.io/verus/guide/cargo_verus.html).
+
+```sh
+VX_PROJECT_ROOT=/absolute/path/to/project \
+  uv run --offline --script /absolute/path/to/vx/scripts/vx_mcp.py
+```
+
+Call `verify_project` with no arguments to use the root `Cargo.toml`. For a
+project nested under the configured root, specify its manifest. For example,
+the following tool arguments verify the `client` package with feature
+`fast-path` enabled.
+
+```json
+{
+  "manifest_path": "crates/Cargo.toml",
+  "packages": ["client"],
+  "features": ["fast-path"],
+  "expand_errors": true
+}
+```
+
+Use `workspace: true` to select all workspace members. For iteration,
+`mode: "focus"` skips re-verifying dependencies and reports that scope in
+the result. The default mode verifies dependencies as well. The result
+includes the command, verifier version when available, exit code, and
+compiler diagnostics with source spans. Paths inside the configured root
+are relative to that root.
+
+Cargo uses the project's configuration and normal build cache. It can
+execute project build scripts and fetch dependencies. Set `offline: true`
+with a warm cache or vendored dependencies and `locked: true` to require an
+up-to-date lockfile. The `uv --offline` flag only applies to the MCP server's
+Python dependencies. For matching offline docs, point `tools/verus/` at the
+same Verus release that the project uses and sync the documentation below.
 
 ## Verify your own exercises
 
@@ -61,4 +102,15 @@ MCP client's environment.
 ```sh
 cargo build --locked --release --manifest-path scripts/vx-parser/Cargo.toml
 export VX_PARSER="$PWD/scripts/vx-parser/target/release/vx-parser"
+```
+
+## Test project verification
+
+The stdio integration test creates a two-crate workspace and checks both a
+successful run and the source location of a failing proof. Set
+`VX_TEST_VERUS` to an unpacked Verus release that provides `cargo-verus`.
+
+```sh
+VX_TEST_VERUS="$PWD/tools/verus" uv run --with 'fastmcp>=4.2,<5' \
+  python -m unittest discover -s tests
 ```
