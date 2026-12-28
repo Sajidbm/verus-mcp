@@ -40,8 +40,10 @@ from pydantic import Field
 
 from vxlib.project import run_project
 
-ROOT = Path(__file__).resolve().parents[1]
-VX = ROOT / "scripts" / "vx"
+SCRIPTS = Path(__file__).resolve().parent
+# Checkout root holding problems/ and tools/; see VX_ROOT in vxlib/runner.py.
+ROOT = Path(os.environ.get("VX_ROOT") or SCRIPTS.parent).resolve()
+VX = SCRIPTS / "vx"
 PROBLEMS = ROOT / "problems"
 GUIDELINES = PROBLEMS / "guidelines.md"
 _project_root = os.environ.get("VX_PROJECT_ROOT")
@@ -82,7 +84,7 @@ def _env() -> dict:
     env["PAGER"] = "cat"
     env.setdefault("VERUS", str(ROOT / "tools" / "verus" / "verus"))
     env["PATH"] = os.pathsep.join(
-        [str(ROOT / "tools" / "verus"), str(ROOT / "scripts"), env.get("PATH", "")])
+        [str(ROOT / "tools" / "verus"), str(SCRIPTS), env.get("PATH", "")])
     return env
 
 

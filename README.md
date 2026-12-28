@@ -114,3 +114,13 @@ successful run and the source location of a failing proof. Set
 VX_TEST_VERUS="$PWD/tools/verus" uv run --with 'fastmcp>=4.2,<5' \
   python -m unittest discover -s tests
 ```
+
+## Use vx from another checkout
+
+By default vx looks for `problems/` and `tools/` next to its own `scripts/`
+directory. To keep vx in a submodule or a separate clone, set `VX_ROOT` to the
+checkout that holds `problems/` and `tools/`.
+
+```sh
+VX_ROOT=/path/to/project python /path/to/verus-mcp/scripts/vx verify problems/x/exercise.rs
+```
