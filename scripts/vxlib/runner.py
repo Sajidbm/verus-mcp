@@ -14,7 +14,9 @@ from typing import Dict, List, Optional, Tuple
 
 from .proofs import Analysis, Item, analyze
 
-ROOT = Path(__file__).resolve().parents[2]
+# Checkout root holding problems/ and tools/. Defaults to the checkout this
+# file lives in; set VX_ROOT to use vx from a submodule or separate install.
+ROOT = Path(os.environ.get("VX_ROOT") or Path(__file__).resolve().parents[2]).resolve()
 VERUS = Path(os.environ.get("VX_VERUS", ROOT / "tools" / "verus" / "verus"))
 RESULTS = re.compile(r"verification results:: (\d+) verified, (\d+) errors?")
 HINTS = [

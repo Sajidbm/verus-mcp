@@ -62,3 +62,13 @@ MCP client's environment.
 cargo build --locked --release --manifest-path scripts/vx-parser/Cargo.toml
 export VX_PARSER="$PWD/scripts/vx-parser/target/release/vx-parser"
 ```
+
+## Use vx from another checkout
+
+By default vx looks for `problems/` and `tools/` next to its own `scripts/`
+directory. To keep vx in a submodule or a separate clone, set `VX_ROOT` to the
+checkout that holds `problems/` and `tools/`.
+
+```sh
+VX_ROOT=/path/to/project python /path/to/verus-mcp/scripts/vx verify problems/x/exercise.rs
+```
